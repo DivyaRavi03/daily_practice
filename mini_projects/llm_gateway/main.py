@@ -1,4 +1,6 @@
 import os
+import sqlite3
+import time
 
 import requests
 from fastapi import FastAPI, HTTPException
@@ -9,6 +11,34 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 app = FastAPI()
+
+
+def init_db():
+    conn = sqlite3.connect("gateway.db")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            model TEXT,
+            latency_ms INT,
+            status INT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def log_request(model, latency_ms, status):
+    conn = sqlite3.connect("gateway.db")
+    conn.execute(
+        "INSERT INTO requests (model, latency_ms, status) VALUES (?, ?, ?)",
+        (model, latency_ms, status),
+    )
+    conn.commit()
+    conn.close()
 
 
 class ChatRequest(BaseModel):
@@ -22,6 +52,8 @@ def health():
 
 @app.post("/chat")
 def chat(request: ChatRequest):
+    start_time = time.perf_counter()
+
     try:
         reply = requests.post(
             OLLAMA_URL,
@@ -33,11 +65,20 @@ def chat(request: ChatRequest):
             timeout=60,
         )
     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        latency_ms = round((time.perf_counter() - start_time) * 1000)
+        log_request(OLLAMA_MODEL, latency_ms, 503)
         raise HTTPException(status_code=503, detail="Ollama is not reachable")
 
+    latency_ms = round((time.perf_counter() - start_time) * 1000)
     data = reply.json()
 
     if reply.status_code != 200:
+        log_request(OLLAMA_MODEL, latency_ms, 502)
         raise HTTPException(status_code=502, detail=data.get("error"))
 
-    return {"reply": data["message"]["content"], "model": OLLAMA_MODEL}
+    log_request(OLLAMA_MODEL, latency_ms, 200)
+    return {
+        "reply": data["message"]["content"],
+        "model": OLLAMA_MODEL,
+        "latency_ms": latency_ms,
+    }
