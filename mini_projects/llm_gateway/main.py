@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+MAX_ATTEMPTS = 3
 
 app = FastAPI()
 
@@ -51,37 +52,49 @@ def health():
 
 
 @app.post("/chat")
+@app.post("/chat")
 def chat(request: ChatRequest):
-    start_time = time.perf_counter()
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        start_time = time.perf_counter()
 
-    try:
-        reply = requests.post(
-            OLLAMA_URL,
-            json={
-                "model": OLLAMA_MODEL,
-                "messages": [{"role": "user", "content": request.message}],
-                "stream": False,
-            },
-            timeout=60,
-        )
-    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        try:
+            reply = requests.post(
+                OLLAMA_URL,
+                json={
+                    "model": OLLAMA_MODEL,
+                    "messages": [{"role": "user", "content": request.message}],
+                    "stream": False,
+                },
+                timeout=60,
+            )
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            latency_ms = round((time.perf_counter() - start_time) * 1000)
+            log_request(OLLAMA_MODEL, latency_ms, 503)
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(2 ** (attempt - 1))   # 1s, then 2s
+            continue
+
         latency_ms = round((time.perf_counter() - start_time) * 1000)
-        log_request(OLLAMA_MODEL, latency_ms, 503)
-        raise HTTPException(status_code=503, detail="Ollama is not reachable")
+        data = reply.json()
 
-    latency_ms = round((time.perf_counter() - start_time) * 1000)
-    data = reply.json()
+        if reply.status_code == 200:
+            log_request(OLLAMA_MODEL, latency_ms, 200)
+            return {
+                "reply": data["message"]["content"],
+                "model": OLLAMA_MODEL,
+                "latency_ms": latency_ms,
+            }
 
-    if reply.status_code != 200:
-        log_request(OLLAMA_MODEL, latency_ms, 502)
+        if reply.status_code == 429 or reply.status_code >= 500:
+            log_request(OLLAMA_MODEL, latency_ms, reply.status_code)
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(2 ** (attempt - 1))
+            continue
+
+        log_request(OLLAMA_MODEL, latency_ms, reply.status_code)
         raise HTTPException(status_code=502, detail=data.get("error"))
 
-    log_request(OLLAMA_MODEL, latency_ms, 200)
-    return {
-        "reply": data["message"]["content"],
-        "model": OLLAMA_MODEL,
-        "latency_ms": latency_ms,
-    }
+    raise HTTPException(status_code=503, detail=f"Ollama failed after {MAX_ATTEMPTS} attempts")
 
 @app.get("/stats")
 def stats():
