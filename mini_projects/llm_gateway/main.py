@@ -82,3 +82,28 @@ def chat(request: ChatRequest):
         "model": OLLAMA_MODEL,
         "latency_ms": latency_ms,
     }
+
+@app.get("/stats")
+def stats():
+    conn = sqlite3.connect("gateway.db")
+
+    total = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+    errors = conn.execute(
+        "SELECT COUNT(*) FROM requests WHERE status != 200"
+    ).fetchone()[0]
+    avg_latency = conn.execute(
+        "SELECT AVG(latency_ms) FROM requests WHERE status = 200"
+    ).fetchone()[0]
+
+    conn.close()
+
+    if total == 0:
+        error_rate = 0
+    else:
+        error_rate = round(errors / total * 100, 1)
+
+    return {
+        "total_requests": total,
+        "avg_latency_ms": round(avg_latency) if avg_latency else 0,
+        "error_rate": error_rate,
+    }
